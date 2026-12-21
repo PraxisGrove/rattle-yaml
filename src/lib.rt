@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-yaml`: YAML 1.2 Core Schema parser (block mappings, block sequences, literal/folded
+//! block scalars, flow collections) and emitter for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const MAX_YAML_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum YamlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Sequence(Vec<YamlValue>),
+    Mapping(Vec<(String, YamlValue)>),
+}
+
+impl YamlValue {
+    pub fn get(&self, key: &str) -> Option<&YamlValue> {
+        match self {
+            YamlValue::Mapping(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            YamlValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            YamlValue::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            YamlValue::Int(v) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            YamlValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_seq(&self) -> Option<&[YamlValue]> {
+        match self {
+            YamlValue::Sequence(s) => Some(s.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_map(&self) -> Option<&[(String, YamlValue)]> {
+        match self {
+            YamlValue::Mapping(m) => Some(m.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YamlError {
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+struct LineInfo {
+    line_no: usize,
+    indent: usize,
+    content: String,
+    raw_after_indent: String,
+}
+
+fn strip_yaml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'#' && !in_single && !in_double && (i == 0 || bytes[i - 1] == b' ') {
+            return raw[..i].trim_end();
+        }
+        i += 1;
+    }
+    raw.trim_end()
+}
+
+pub fn parse_yaml(input: &str) -> Result<YamlValue, YamlError> {
+    let mut raw_lines: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, line) in input.lines().enumerate() {
+        if line.contains('\t') && line.trim_start_matches(' ').starts_with('\t') {
+            return Err(YamlError {
+                line: idx + 1,
+                message: String::from("tabs are not allowed for YAML indentation"),
+            });
+        }
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        raw_lines.push((idx + 1, spaces, String::from(&line[spaces..])));
+    }
+
+    let mut lines = Vec::new();
+    for (ln, indent, rest) in &raw_lines {
+        let stripped = strip_yaml_comment(rest);
+        if stripped.is_empty() || stripped == "---" || stripped == "..." {
+            continue;
+        }
+        lines.push(LineInfo {
+            line_no: *ln,
+            indent: *indent,
+            content: String::from(stripped),
+            raw_after_indent: rest.clone(),
+        });
+    }
+
+    if lines.is_empty() {
+        return Ok(YamlValue::Null);
+    }
+
+    let mut cursor = 0usize;
+    let base_indent = lines[0].indent;
+    parse_node(&lines, &raw_lines, &mut cursor, base_indent, 0)
+}
+
+fn parse_node(
+    lines: &[LineInfo],
+    raw_lines: &[(usize, usize, String)],
+    cursor: &mut usize,
+    expected_indent: usize,
+    depth: usize,
+) -> Result<YamlValue, YamlError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(YamlError {
+            line: lines.get(*cursor).map(|l| l.line_no).unwrap_or(1),
+            message: String::from("maximum YAML nesting depth exceeded"),
+        });
+    }
+    if *cursor >= lines.len() {
+        return Ok(YamlValue::Null);
+    }
+    let first = &lines[*cursor];
+    if first.indent < expected_indent {
+        return Ok(YamlValue::Null);
+    }
+
+    if first.content == "-" || first.content.starts_with("- ") {
+        parse_block_sequence(lines, raw_lines, cursor, first.indent, depth)
+    } else if split_mapping_kv(&first.content).is_some() {
+        parse_block_mapping(lines, raw_lines, cursor, first.indent, depth)
+    } else {
+        let val = parse_inline_value(&first.content, first.line_no)?;
+        *cursor += 1;
+        Ok(val)
+    }
+}
+
+fn parse_block_sequence(
+    lines: &[LineInfo],
+    raw_lines: &[(usize, usize, String)],
+    cursor: &mut usize,
+    seq_indent: usize,
+    depth: usize,
+) -> Result<YamlValue, YamlError> {
+    let mut items = Vec::new();
+    while *cursor < lines.len() {
+        let cur = &lines[*cursor];
+        if cur.indent < seq_indent {
+            break;
+        }
+        if cur.indent != seq_indent || !(cur.content == "-" || cur.content.starts_with("- ")) {
+            break;
+        }
+        let after_dash = if cur.content == "-" {
+            ""
+        } else {
+            cur.content[2..].trim()
+        };
+
+        if after_dash.is_empty() {
+            *cursor += 1;
+            if *cursor < lines.len() && lines[*cursor].indent > seq_indent {
+                let child_indent = lines[*cursor].indent;
+                items.push(parse_node(
+                    lines,
+                    raw_lines,
+                    cursor,
+                    child_indent,
+                    depth + 1,
+                )?);
+            } else {
+                items.push(YamlValue::Null);
+            }
+        } else if let Some((k_raw, v_raw)) = split_mapping_kv(after_dash) {
+            // Compact sequence-of-mappings entry: `- id: 1` followed by indented sibling keys!
+            let line_no = cur.line_no;
+            let item_map_indent = seq_indent + 2;
+            let key = unquote_key(k_raw, line_no)?;
+            *cursor += 1;
+            let first_val = if v_raw.is_empty() {
+                if *cursor < lines.len() && lines[*cursor].indent > item_map_indent {
+                    let ci = lines[*cursor].indent;
+                    parse_node(lines, raw_lines, cursor, ci, depth + 1)?
+                } else {
+                    YamlValue::Null
+                }
+            } else {
+                parse_inline_value(v_raw, line_no)?
+            };
+            let mut pairs = vec![(key, first_val)];
+            while *cursor < lines.len() && lines[*cursor].indent >= item_map_indent {
+                if lines[*cursor].indent != item_map_indent {
+                    break;
+                }
+                let Some((sk, sv)) = split_mapping_kv(&lines[*cursor].content) else {
+                    break;
+                };
+                let sln = lines[*cursor].line_no;
+                let skey = unquote_key(sk, sln)?;
+                let sval_str = String::from(sv);
+                *cursor += 1;
+                let sval = parse_rhs_or_nested(
+                    &sval_str,
+                    sln,
+                    item_map_indent,
+                    lines,
+                    raw_lines,
+                    cursor,
+                    depth + 1,
+                )?;
+                upsert_pair(&mut pairs, skey, sval);
+            }
+            items.push(YamlValue::Mapping(pairs));
+        } else {
+            let val = parse_inline_value(after_dash, cur.line_no)?;
+            *cursor += 1;
+            items.push(val);
+        }
+    }
+    Ok(YamlValue::Sequence(items))
+}
+
+fn parse_block_mapping(
+    lines: &[LineInfo],
+    raw_lines: &[(usize, usize, String)],
+    cursor: &mut usize,
+    map_indent: usize,
+    depth: usize,
+) -> Result<YamlValue, YamlError> {
+    let mut pairs = Vec::new();
+    while *cursor < lines.len() {
+        let cur = &lines[*cursor];
+        if cur.indent < map_indent {
+            break;
+        }
+        if cur.indent != map_indent {
+            return Err(YamlError {
+                line: cur.line_no,
+                message: String::from("unexpected indentation inside block mapping"),
+            });
+        }
+        let Some((k_raw, v_raw)) = split_mapping_kv(&cur.content) else {
+            break;
+        };
+        let line_no = cur.line_no;
+        let key = unquote_key(k_raw, line_no)?;
+        let rhs = String::from(v_raw);
+        let _ = &cur.raw_after_indent;
+        *cursor += 1;
+
+        let val = parse_rhs_or_nested(
+            &rhs,
+            line_no,
+            map_indent,
+            lines,
+            raw_lines,
+            cursor,
+            depth + 1,
+        )?;
+        upsert_pair(&mut pairs, key, val);
+    }
+    Ok(YamlValue::Mapping(pairs))
+}
+
+fn parse_rhs_or_nested(
+    rhs: &str,
+    key_line_no: usize,
+    parent_indent: usize,
+    lines: &[LineInfo],
+    raw_lines: &[(usize, usize, String)],
+    cursor: &mut usize,
+    depth: usize,
+) -> Result<YamlValue, YamlError> {
+    if matches!(rhs, "|" | "|-" | ">" | ">-") {
+        let folded = rhs.starts_with('>');
+        let strip_final_nl = rhs.ends_with('-');
+        let text = collect_block_scalar(raw_lines, key_line_no, parent_indent, folded, strip_final_nl);
+        let end_line = raw_lines
+            .iter()
+            .skip_while(|(ln, _, _)| *ln <= key_line_no)
+            .take_while(|(_, ind, txt)| txt.trim().is_empty() || *ind > parent_indent)
+            .last()
+            .map(|(ln, _, _)| *ln)
+            .unwrap_or(key_line_no);
+        while *cursor < lines.len() && lines[*cursor].line_no <= end_line {
+            *cursor += 1;
+        }
+        Ok(YamlValue::String(text))
+    } else if rhs.is_empty() {
+        if *cursor < lines.len() && lines[*cursor].indent > parent_indent {
+            let child_indent = lines[*cursor].indent;
+            parse_node(lines, raw_lines, cursor, child_indent, depth)
+        } else {
+            Ok(YamlValue::Null)
+        }
+    } else {
+        parse_inline_value(rhs, key_line_no)
+    }
+}
+
+fn collect_block_scalar(
+    raw_lines: &[(usize, usize, String)],
+    header_line_no: usize,
+    parent_indent: usize,
+    folded: bool,
+    strip_trailing_nl: bool,
+) -> String {
+    let mut block_indent: Option<usize> = None;
+    let mut collected: Vec<String> = Vec::new();
+
+    for &(ln, ind, ref rest) in raw_lines {
+        if ln <= header_line_no {
+            continue;
+        }
+        if rest.trim().is_empty() {
+            collected.push(String::new());
+            continue;
+        }
+        if ind <= parent_indent {
+            break;
+        }
+        let base = *block_indent.get_or_insert(ind);
+        if ind < base {
+            break;
+        }
+        let extra_spaces = " ".repeat(ind - base);
+        collected.push(format!("{}{}", extra_spaces, rest.trim_end_matches('\r')));
+    }
+
+    while collected.last().map(|s| s.is_empty()).unwrap_or(false) {
+        collected.pop();
+    }
+
+    let mut out = if folded {
+        collected.join(" ")
+    } else {
+        collected.join("\n")
+    };
+    if !strip_trailing_nl && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn upsert_pair(pairs: &mut Vec<(String, YamlValue)>, key: String, val: YamlValue) {
+    for (ek, ev) in pairs.iter_mut() {
+        if *ek == key {
+            *ev = val;
+            return;
+        }
+    }
+    pairs.push((key, val));
+}
+
+fn split_mapping_kv(s: &str) -> Option<(&str, &str)> {
+    if s.starts_with('[') || s.starts_with('{') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b':' && !in_single && !in_double {
+            if i + 1 == bytes.len() || bytes[i + 1] == b' ' {
+                let k = s[..i].trim();
+                let v = s[i + 1..].trim();
+                if !k.is_empty() {
+                    return Some((k, v));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_key(raw: &str, line: usize) -> Result<String, YamlError> {
+    match parse_scalar(raw, line)? {
+        YamlValue::String(s) => Ok(s),
+        YamlValue::Int(n) => Ok(n.to_string()),
+        YamlValue::Bool(b) => Ok(b.to_string()),
+        _ => Err(YamlError {
+            line,
+            message: String::from("invalid mapping key"),
+        }),
+    }
+}
+
+fn parse_inline_value(s: &str, line: usize) -> Result<YamlValue, YamlError> {
+    let trimmed = s.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        if inner.trim().is_empty() {
+            return Ok(YamlValue::Sequence(Vec::new()));
+        }
+        let mut items = Vec::new();
+        for part in split_flow_top_level(inner) {
+            items.push(parse_inline_value(part.trim(), line)?);
+        }
+        return Ok(YamlValue::Sequence(items));
+    }
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        if inner.trim().is_empty() {
+            return Ok(YamlValue::Mapping(Vec::new()));
+        }
+        let mut pairs = Vec::new();
+        for part in split_flow_top_level(inner) {
+            let Some((k, v)) = split_mapping_kv(part.trim()) else {
+                return Err(YamlError {
+                    line,
+                    message: String::from("invalid flow mapping entry"),
+                });
+            };
+            upsert_pair(&mut pairs, unquote_key(k, line)?, parse_inline_value(v, line)?);
+        }
+        return Ok(YamlValue::Mapping(pairs));
+    }
+    parse_scalar(trimmed, line)
+}
+
+fn split_flow_top_level(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'[' || b == b'{' {
+                depth += 1;
+            } else if b == b']' || b == b'}' {
+                depth -= 1;
+            } else if b == b',' && depth == 0 {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn parse_scalar(s: &str, line: usize) -> Result<YamlValue, YamlError> {
+    if s.is_empty() || matches!(s, "null" | "Null" | "NULL" | "~") {
+        return Ok(YamlValue::Null);
+    }
+    if matches!(s, "true" | "True" | "TRUE") {
+        return Ok(YamlValue::Bool(true));
+    }
+    if matches!(s, "false" | "False" | "FALSE") {
+        return Ok(YamlValue::Bool(false));
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return Ok(YamlValue::String(inner.replace("''", "'")));
+    }
+    if s.starts_with('"') {
+        let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+            return Err(YamlError {
+                line,
+                message: String::from("unclosed double-quoted string"),
+            });
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {
+                        return Err(YamlError {
+                            line,
+                            message: String::from("dangling escape in string"),
+                        });
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Ok(YamlValue::String(out));
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if let Ok(v) = i64::from_str_radix(hex, 16) {
+            return Ok(YamlValue::Int(v));
+        }
+    }
+    if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        if let Ok(v) = i64::from_str_radix(oct, 8) {
+            return Ok(YamlValue::Int(v));
+        }
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        return Ok(YamlValue::Int(v));
+    }
+    match s {
+        ".inf" | ".Inf" | ".INF" | "+.inf" => return Ok(YamlValue::Float(f64::INFINITY)),
+        "-.inf" | "-.Inf" | "-.INF" => return Ok(YamlValue::Float(f64::NEG_INFINITY)),
+        ".nan" | ".NaN" | ".NAN" => return Ok(YamlValue::Float(f64::NAN)),
+        _ => {}
+    }
+    if (s.contains('.') || s.contains('e') || s.contains('E'))
+        && let Ok(f) = s.parse::<f64>()
+    {
+        return Ok(YamlValue::Float(f));
+    }
+    Ok(YamlValue::String(String::from(s)))
+}
+
+pub fn emit_yaml(val: &YamlValue) -> String {
+    let mut out = String::new();
+    emit_node(val, 0, &mut out);
+    out
+}
+
+fn emit_node(val: &YamlValue, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match val {
+        YamlValue::Null => out.push_str("null\n"),
+        YamlValue::Bool(b) => {
+            out.push_str(if *b { "true\n" } else { "false\n" });
+        }
+        YamlValue::Int(n) => {
+            out.push_str(&n.to_string());
+            out.push('\n');
+        }
+        YamlValue::Float(f) => {
+            if f.is_nan() {
+                out.push_str(".nan\n");
+            } else if f.is_infinite() {
+                out.push_str(if f.is_sign_positive() {
+                    ".inf\n"
+                } else {
+                    "-.inf\n"
+                });
+            } else {
+                out.push_str(&f.to_string());
+                out.push('\n');
+            }
+        }
+        YamlValue::String(s) => {
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push(other),
+                }
+            }
+            out.push_str("\"\n");
+        }
+        YamlValue::Sequence(items) => {
+            if items.is_empty() {
+                out.push_str("[]\n");
+                return;
+            }
+            for item in items {
+                out.push_str(&pad);
+                match item {
+                    YamlValue::Sequence(_) | YamlValue::Mapping(_) => {
+                        out.push_str("-\n");
+                        emit_node(item, indent + 2, out);
+                    }
+                    _ => {
+                        out.push_str("- ");
+                        emit_node(item, indent + 2, out);
+                    }
+                }
+            }
+        }
+        YamlValue::Mapping(pairs) => {
+            if pairs.is_empty() {
+                out.push_str("{}\n");
+                return;
+            }
+            for (k, v) in pairs {
+                out.push_str(&pad);
+                out.push_str(k);
+                match v {
+                    YamlValue::Sequence(s) if !s.is_empty() => {
+                        out.push_str(":\n");
+                        emit_node(v, indent + 2, out);
+                    }
+                    YamlValue::Mapping(m) if !m.is_empty() => {
+                        out.push_str(":\n");
+                        emit_node(v, indent + 2, out);
+                    }
+                    _ => {
+                        out.push_str(": ");
+                        emit_node(v, indent + 2, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml12_block_mappings_sequences_flow_and_block_scalars() {
+        let doc = r#"
+---
+service:
+  name: api-gateway
+  replicas: 3
+  tls: true
+  limits: { rpm: 600, burst: 60 }
+routes:
+  - path: /v1/messages
+    timeout_ms: 30000
+  - path: /healthz
+    timeout_ms: 1000
+banner: |-
+  Welcome to Rattle
+  Line Two
+"#;
+        let val = parse_yaml(doc).unwrap();
+        let svc = val.get("service").unwrap();
+        assert_eq!(svc.get("name").unwrap().as_str(), Some("api-gateway"));
+        assert_eq!(svc.get("replicas").unwrap().as_i64(), Some(3));
+        assert_eq!(svc.get("tls").unwrap().as_bool(), Some(true));
+        assert_eq!(
+            svc.get("limits").unwrap().get("rpm").unwrap().as_u64(),
+            Some(600)
+        );
+
+        let routes = val.get("routes").unwrap().as_seq().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].get("path").unwrap().as_str(), Some("/v1/messages"));
+        assert_eq!(routes[1].get("timeout_ms").unwrap().as_u64(), Some(1000));
+        assert_eq!(
+            val.get("banner").unwrap().as_str(),
+            Some("Welcome to Rattle\nLine Two")
+        );
+
+        let emitted = emit_yaml(&val);
+        let reparsed = parse_yaml(&emitted).unwrap();
+        assert_eq!(reparsed, val);
+    }
+}

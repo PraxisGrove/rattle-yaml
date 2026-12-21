@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Bounded YAML indentation nesting invariant: depth <= max_depth.
+abbrev pub yaml_depth_bounded : ℕ → ℕ → Bool
+yaml_depth_bounded depth max_depth = leb depth max_depth
